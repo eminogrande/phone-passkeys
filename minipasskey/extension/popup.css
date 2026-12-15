@@ -1,0 +1,6 @@
+:root { color-scheme: light dark; }
+body { margin: 0; padding: 14px 16px; font: 13.5px/1.4 system-ui, sans-serif; min-width: 260px; }
+h1 { font-size: 15px; margin: 0 0 8px; }
+p { margin: 0; }
+.ok { color: #1e8e3e; }
+.bad { color: #d93025; }

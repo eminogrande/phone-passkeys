@@ -1,0 +1,43 @@
+{
+  "manifest_version": 2,
+  "name": "MiniPasskey",
+  "version": "1.0.0",
+  "description": "Minimal, hardened WebAuthn hybrid transport (phone QR passkeys) for Firefox on Linux.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "phone-passkeys@zen-extensions.local",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  },
+  "content_security_policy": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'",
+  "permissions": [
+    "nativeMessaging",
+    "<all_urls>"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["bridge.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    },
+    {
+      "matches": ["<all_urls>"],
+      "js": ["page.js"],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    }
+  ],
+  "browser_action": {
+    "default_title": "MiniPasskey",
+    "default_popup": "popup.html"
+  }
+}
