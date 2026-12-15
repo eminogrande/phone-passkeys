@@ -1,5 +1,7 @@
 # Phone Passkeys for Zen / Firefox on Linux
 
+> **Fork status:** This is a genuine GitHub fork of `Victorohrn/phone-passkeys`, preserving the upstream history. The upstream Rust implementation remains in `host/` and `extension/`. An independently implemented, additive alternative is in `minipasskey/`; it does not claim to be a drop-in replacement until a real phone ceremony is verified.
+
 Sign in with the passkeys on your phone or tablet by scanning a QR code, the way
 Chrome's "Use your phone or tablet" option works. Firefox (and therefore Zen)
 on Linux does not implement the WebAuthn *hybrid* transport (caBLE), so sites
@@ -32,6 +34,18 @@ adds the native `largeBlob` extension phones implement. Apple's sign-in
 (icloud.com, Apple Account) stores device keys in the passkey's large blob and
 fails with "Your browser needs to be updated" without it. `host/VENDOR.md`
 describes the patch; it is meant to go upstream.
+
+## Forked minimal implementation
+
+The fork contains an additive alternative under `minipasskey/`:
+
+```sh
+python3 minipasskey/test_minipasskey.py
+```
+
+This test suite currently passes local crypto/protocol, QR, native-messaging, Bluetooth-detection, and extension tests. A real Android/iPhone ceremony is **UNVERIFIED**. The alternative requires Python 3, system OpenSSL 3, BlueZ/GIO D-Bus, and a Firefox build/profile that permits unsigned development extensions. Stock Firefox ESR may disable the unsigned XPI.
+
+The original upstream implementation remains available and is documented below. See [`MINIPASSKEY.md`](MINIPASSKEY.md) and [`CHANGELOG.md`](CHANGELOG.md) for the separation and verification status.
 
 ## Requirements
 
