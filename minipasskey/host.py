@@ -33,7 +33,10 @@ from typing import Any
 from urllib.parse import urljoin, urlparse
 import zlib
 
-VERSION = "1.0.0"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import card  # noqa: E402  (CTAP2 over PC/SC, optional second transport)
+
+VERSION = "1.1.0"
 MAX_IN, MAX_OUT, MAX_CBOR, MAX_BLOB = 256 * 1024, 1024 * 1024, 1024 * 1024, 1024 * 1024
 FIDO_UUIDS = ("0000fff9-0000-1000-8000-00805f9b34fb", "0000fde2-0000-1000-8000-00805f9b34fb")
 TUNNEL_DOMAINS = ("cable.ua5v.com", "cable.auth.com")
@@ -51,6 +54,10 @@ class ProtocolError(Exception):
         self.name, self.message, self.retryable = name, message, retryable
 
 
+class _SwitchToCard(Exception):
+    """Raised when the user asks to leave the phone path for the card."""
+
+
 # ============================================================ OpenSSL 3 crypto
 
 _lc = ctypes.CDLL("libcrypto.so.3")
@@ -59,6 +66,7 @@ for _fn, _args, _res in (
     ("EVP_CIPHER_CTX_free", [c_void_p], None),
     ("EVP_aes_256_ecb", [], c_void_p),
     ("EVP_aes_256_gcm", [], c_void_p),
+    ("EVP_aes_256_cbc", [], c_void_p),
     ("EVP_CipherInit_ex", [c_void_p, c_void_p, c_void_p, c_void_p, c_void_p, c_int], c_int),
     ("EVP_CipherUpdate", [c_void_p, c_void_p, POINTER(c_int), c_void_p, c_int], c_int),
     ("EVP_CipherFinal_ex", [c_void_p, c_void_p, POINTER(c_int)], c_int),
@@ -572,17 +580,17 @@ def _bluez_adapter() -> tuple[Any, str] | None:
         return None
 
 
-def await_ble_advert(eid_key: bytes, cancel: threading.Event, deadline: float) -> bytes:
+def await_ble_advert(eid_key: bytes, cancel: threading.Event, deadline: float, switch: Any = None) -> bytes:
     from gi.repository import Gio, GLib
 
     found = _bluez_adapter()
     if not found:
         raise ProtocolError("NotSupportedError", "No powered Bluetooth adapter found. Turn Bluetooth on first.")
     bus, adapter_path = found
-    loop, matched = GLib.MainLoop(), []
+    loop, matched, switched = GLib.MainLoop(), [], []
 
     def check_svc(svc: Any) -> None:
-        if matched or not isinstance(svc, dict):
+        if matched or switched or not isinstance(svc, dict):
             return
         for uuid, val in svc.items():
             if uuid.lower() in FIDO_UUIDS:
@@ -603,6 +611,10 @@ def await_ble_advert(eid_key: bytes, cancel: threading.Event, deadline: float) -
             check_svc(ifs["org.bluez.Device1"]["ServiceData"])
 
     def on_timeout() -> bool:
+        if switch is not None and switch.is_set():
+            switched.append(True)
+            loop.quit()
+            return False
         if matched or cancel.is_set() or time.monotonic() >= deadline:
             loop.quit()
             return False
@@ -637,6 +649,8 @@ def await_ble_advert(eid_key: bytes, cancel: threading.Event, deadline: float) -
                 pass
     if matched:
         return matched[0]
+    if switched:
+        raise _SwitchToCard()
     raise ProtocolError("AbortError", "The operation was cancelled.") if cancel.is_set() else ProtocolError("NotAllowedError", "Timed out waiting for phone Bluetooth proximity.")
 
 
@@ -1007,6 +1021,177 @@ def format_ctap_response(cmd: str, rp_id: str, cd_json: bytes, opts: dict[str, A
     return {"id": cid, "rawId": cid, "type": "public-key", "authenticatorAttachment": "cross-platform", "response": out_r, "clientExtensionResults": ext_out}
 
 
+def _card_prf_results(blob: Any, session: Any) -> dict[str, str] | None:
+    if session is None or not isinstance(blob, bytes):
+        return None
+    out: dict[str, str] = {}
+    for name, value in zip(("first", "second"), card.decrypt_hmac_secret(session.k, blob)):
+        out[name] = b64u_enc(value)
+    return out
+
+
+def format_card_response(
+    cmd: Any, rp_id: str, cd_json: bytes, opts: dict[str, Any], info: dict[str, Any], resp: dict[str, Any],
+    session: Any = None, prf_results: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    ad = resp.get(2)
+    if not isinstance(ad, bytes):
+        raise ProtocolError("UnknownError", "The card returned no authenticator data.")
+    parsed = card.parse_auth_data(ad, rp_id)
+    req_exts = opts.get("extensions") if isinstance(opts.get("extensions"), dict) else {}
+    ext_out: dict[str, Any] = {}
+
+    if cmd == "create":
+        if not parsed["flags"] & 0x40:
+            raise ProtocolError("UnknownError", "Missing attested credential data.")
+        cid_raw = parsed["cred_id"]
+        if opts.get("attestation") in ("direct", "enterprise"):
+            att_obj = cbor_encode({"fmt": str(resp.get(1, "none")), "attStmt": resp.get(3) if isinstance(resp.get(3), dict) else {}, "authData": ad})
+        else:
+            att_obj = cbor_encode({"fmt": "none", "attStmt": {}, "authData": ad})
+        cose = parsed["cose"] if isinstance(parsed["cose"], dict) else {}
+        spki, alg = cose_to_spki(cose)
+        transports = ["smart-card"] + [t for t in (info.get(9) or []) if isinstance(t, str) and t not in ("hybrid", "internal")]
+        if "hmac-secret" in (info.get(2) or []) and isinstance(req_exts.get("prf"), dict):
+            ext_out["prf"] = {"enabled": True}
+            if prf_results:
+                ext_out["prf"]["results"] = prf_results
+        if req_exts.get("credProps"):
+            sel = opts.get("authenticatorSelection") if isinstance(opts.get("authenticatorSelection"), dict) else {}
+            ext_out["credProps"] = {"rk": sel.get("residentKey") in ("required", "preferred") or bool(sel.get("requireResidentKey"))}
+        cid = b64u_enc(cid_raw)
+        out_r = {
+            "clientDataJSON": b64u_enc(cd_json), "authenticatorData": b64u_enc(ad), "attestationObject": b64u_enc(att_obj),
+            "transports": transports, "publicKeyAlgorithm": alg,
+            **({"publicKey": b64u_enc(spki)} if spki else {}),
+        }
+        return {"id": cid, "rawId": cid, "type": "public-key", "authenticatorAttachment": "cross-platform", "response": out_r, "clientExtensionResults": ext_out}
+
+    cred = resp.get(1)
+    cid_raw = cred.get("id") if isinstance(cred, dict) and isinstance(cred.get("id"), bytes) else None
+    if cid_raw is None:
+        allow = opts.get("allowCredentials")
+        if isinstance(allow, list) and len(allow) == 1 and isinstance(allow[0], dict):
+            cid_raw = b64u_dec(allow[0].get("id", ""))
+        if cid_raw is None:
+            raise ProtocolError("UnknownError", "Authenticator omitted credential ID.")
+    sig = resp.get(3)
+    if not isinstance(sig, bytes):
+        raise ProtocolError("UnknownError", "Authenticator omitted signature.")
+    user = resp.get(4)
+    uhandle = user.get("id") if isinstance(user, dict) and isinstance(user.get("id"), bytes) else None
+    if isinstance(req_exts.get("prf"), dict):
+        results = _card_prf_results(card.find_hmac_secret(parsed["extensions"]), session)
+        if results:
+            ext_out["prf"] = {"results": results}
+    cid = b64u_enc(cid_raw)
+    out_r = {
+        "clientDataJSON": b64u_enc(cd_json), "authenticatorData": b64u_enc(ad), "signature": b64u_enc(sig),
+        **({"userHandle": b64u_enc(uhandle)} if uhandle is not None else {}),
+    }
+    return {"id": cid, "rawId": cid, "type": "public-key", "authenticatorAttachment": "cross-platform", "response": out_r, "clientExtensionResults": ext_out}
+
+
+def _card_allow_list(opts: dict[str, Any]) -> list[dict[str, Any]] | None:
+    allow = opts.get("allowCredentials")
+    if not isinstance(allow, list) or not allow:
+        return None
+    keep: list[dict[str, Any]] = []
+    for c in allow:
+        if not isinstance(c, dict):
+            continue
+        try:
+            cid = b64u_dec(c.get("id", ""))
+        except Exception:
+            continue
+        if len(cid) == card.CRED_ID_LEN:
+            keep.append({"id": cid, "type": str(c.get("type") or "public-key")})
+        if len(keep) == card.MAX_CREDENTIALS_IN_LIST:
+            break
+    if not keep:
+        raise ProtocolError("NotAllowedError", "None of the listed credentials is stored on this card.")
+    return keep
+
+
+def _card_check_cancel(cancel: threading.Event) -> None:
+    if cancel is not None and cancel.is_set():
+        raise ProtocolError("AbortError", "The operation was cancelled.")
+
+
+def run_card_ceremony(
+    req_id: str, cmd: Any, rp_id: str, cd_json: bytes, cd_hash: bytes, opts: dict[str, Any], send: Any, cancel: threading.Event,
+) -> None:
+    try:
+        req_exts = opts.get("extensions") if isinstance(opts.get("extensions"), dict) else {}
+        want_prf = isinstance(req_exts.get("prf"), dict)
+        send({"type": "state", "id": req_id, "state": "card-waiting", "detail": "Touch the card and enter your PIN."})
+        try:
+            reader = card.open_reader()
+        except card.CardError as e:
+            raise ProtocolError("NotAllowedError", e.message or "The card could not be reached.")
+        with reader:
+            info = card.get_info(reader)
+            send({"type": "state", "id": req_id, "state": "card-reading", "detail": "Talking to the card."})
+            _card_check_cancel(cancel)
+
+            if cmd == "create":
+                sel = opts.get("authenticatorSelection") if isinstance(opts.get("authenticatorSelection"), dict) else {}
+                rk = sel.get("residentKey") in ("required", "preferred") or bool(sel.get("requireResidentKey"))
+                if rk and info.get(20) == 0:
+                    raise ProtocolError(
+                        "NotAllowedError",
+                        "The card has no free memory for another discoverable passkey. Use a non-resident security-key login on this site instead.",
+                    )
+                user = opts.get("user") if isinstance(opts.get("user"), dict) else {}
+                if not user.get("id"):
+                    raise ProtocolError("UnknownError", "Missing user.id in create options.")
+                user_id = b64u_dec(user["id"])
+                exclude = []
+                for c in opts.get("excludeCredentials") or []:
+                    if isinstance(c, dict) and c.get("id"):
+                        exclude.append({"id": b64u_dec(c["id"]), "type": "public-key"})
+                session = card.get_pin_token(reader, card.prompt_pin(), card.PERM_MAKE_CREDENTIAL, rp_id)
+                pin_auth_bytes = card.pin_auth(session.token, cd_hash)
+                _card_check_cancel(cancel)
+                payload = card.build_make_credential(cd_hash, rp_id, user_id, None, rk, pin_auth_bytes, want_prf, None, exclude)
+                resp = card.send_ctap(reader, card.CTAP_MAKE_CREDENTIAL, payload)
+
+                prf_results = None
+                salts = _prf_salts(req_exts["prf"].get("eval")) if want_prf else None
+                if salts is not None:
+                    try:
+                        _card_check_cancel(cancel)
+                        new_id = card.parse_auth_data(resp.get(2), rp_id)["cred_id"]
+                        follow = card.build_get_assertion(
+                            cd_hash, rp_id, allow=[{"id": new_id, "type": "public-key"}], pin_auth_bytes=pin_auth_bytes,
+                            hmac_secret=card.hmac_secret_params(session.cose, session.kh, session.k, list(salts.values())), up=False,
+                        )
+                        f_resp = card.send_ctap(reader, card.CTAP_GET_ASSERTION, follow)
+                        prf_results = _card_prf_results(card.find_hmac_secret(card.parse_auth_data(f_resp.get(2), rp_id)["extensions"]), session)
+                    except ProtocolError:
+                        prf_results = None
+                send({"type": "result", "id": req_id, "credential": format_card_response(cmd, rp_id, cd_json, opts, info, resp, session, prf_results)})
+                return
+
+            uv_mode = opts.get("userVerification")
+            allow = _card_allow_list(opts)
+            session = None
+            pin_auth_bytes = None
+            if uv_mode != "discouraged":
+                session = card.get_pin_token(reader, card.prompt_pin(), card.PERM_GET_ASSERTION, rp_id)
+                pin_auth_bytes = card.pin_auth(session.token, cd_hash)
+            _card_check_cancel(cancel)
+            hmac_secret = None
+            salts = _prf_salts(req_exts["prf"].get("eval")) if want_prf else None
+            if salts is not None and session is not None:
+                hmac_secret = card.hmac_secret_params(session.cose, session.kh, session.k, list(salts.values()))
+            payload = card.build_get_assertion(cd_hash, rp_id, allow=allow, pin_auth_bytes=pin_auth_bytes, hmac_secret=hmac_secret, up=True)
+            resp = card.send_ctap(reader, card.CTAP_GET_ASSERTION, payload)
+            send({"type": "result", "id": req_id, "credential": format_card_response(cmd, rp_id, cd_json, opts, info, resp, session)})
+    except card.CardError as e:
+        raise ProtocolError("NotAllowedError", e.message or "The card could not be reached.")
+
+
 # ============================================================ Ceremony & stdio loop
 
 def _pad_frame(mtype: int, payload: bytes) -> bytes:
@@ -1020,7 +1205,12 @@ def _unpad_frame(data: bytes) -> bytes:
     return data[: len(data) - data[-1] - 1]
 
 
-def run_ceremony(req: dict[str, Any], psl: PublicSuffixMatcher, send: Any, cancel: threading.Event) -> None:
+def _card_mode() -> str:
+    mode = os.environ.get("MINIPASSKEY_CARD", "auto").strip().lower()
+    return mode if mode in ("auto", "off", "only") else "auto"
+
+
+def run_ceremony(req: dict[str, Any], psl: PublicSuffixMatcher, send: Any, cancel: threading.Event, switch: threading.Event | None = None) -> None:
     req_id = str(req.get("id", ""))
     try:
         cmd, origin, top_origin, opts = req.get("cmd"), str(req.get("origin", "")), req.get("topOrigin"), req.get("options")
@@ -1033,7 +1223,13 @@ def run_ceremony(req: dict[str, Any], psl: PublicSuffixMatcher, send: Any, cance
             raise ProtocolError("TypeError", "Missing WebAuthn challenge.")
         raw_rp = opts.get("rpId") if cmd == "get" else (opts.get("rp") or {}).get("id")
         rp_id = validate_rp_id(origin, raw_rp if isinstance(raw_rp, str) else None, psl)
-        if _bluez_adapter() is None:
+        card_mode = _card_mode()
+        card_state = card.probe() if card_mode != "off" else {"available": False, "detail": "card transport disabled"}
+        send({"type": "card", "id": req_id, "available": bool(card_state.get("available")), "reader": card_state.get("reader"), "detail": card_state.get("detail", ""), "remainingDiscoverableCredentials": card_state.get("remainingDiscoverableCredentials")})
+        use_card = bool(card_state.get("available")) and (card_mode == "only" or _bluez_adapter() is None or (switch is not None and switch.is_set()))
+        if card_mode == "only" and not use_card:
+            raise ProtocolError("NotSupportedError", card_state.get("detail") or "No card found.")
+        if not use_card and _bluez_adapter() is None:
             raise ProtocolError("NotSupportedError", "No powered Bluetooth adapter found. Turn Bluetooth on first.")
 
         cd_json = build_client_data(cmd, opts["challenge"], origin, top_origin)
@@ -1041,13 +1237,17 @@ def run_ceremony(req: dict[str, Any], psl: PublicSuffixMatcher, send: Any, cance
         t_ms = opts.get("timeout", 120000)
         deadline = time.monotonic() + max(120.0, min(300.0, (float(t_ms) if isinstance(t_ms, (int, float)) else 120000.0) / 1000.0))
 
+        if use_card:
+            run_card_ceremony(req_id, cmd, rp_id, cd_json, cd_hash, opts, send, cancel)
+            return
+
         for attempt in range(1, 4):
             static_key, ws, c_send = P256Key(), None, None
             try:
                 qr_secret = secrets.token_bytes(16)
                 send({"type": "qr", "id": req_id, "fido": build_fido_qr(static_key.pub33, qr_secret, cmd == "create"), "rpId": rp_id, "origin": origin})
                 send({"type": "state", "id": req_id, "state": "waiting"})
-                advert = await_ble_advert(cable_derive(qr_secret, b"", 1), cancel, deadline)
+                advert = await_ble_advert(cable_derive(qr_secret, b"", 1), cancel, deadline, switch)
                 send({"type": "state", "id": req_id, "state": "connecting"})
 
                 domain = decode_tunnel_domain(struct.unpack_from("<H", advert, 14)[0])
@@ -1105,6 +1305,9 @@ def run_ceremony(req: dict[str, Any], psl: PublicSuffixMatcher, send: Any, cance
                     cancel.wait(1.0)
                     continue
                 raise
+            except _SwitchToCard:
+                run_card_ceremony(req_id, cmd, rp_id, cd_json, cd_hash, opts, send, cancel)
+                return
             finally:
                 if ws is not None:
                     if c_send is not None:
@@ -1126,6 +1329,7 @@ def main() -> None:
     lock, stdin, stdout, psl = threading.Lock(), sys.stdin.buffer, sys.stdout.buffer, PublicSuffixMatcher()
     active_t: threading.Thread | None = None
     active_c: threading.Event | None = None
+    active_s: threading.Event | None = None
     active_id = ""
 
     def send(msg: dict[str, Any]) -> None:
@@ -1150,14 +1354,17 @@ def main() -> None:
             continue
         kind = msg.get("type")
         if kind == "ping":
-            send({"type": "pong", "version": VERSION, "bluetooth": _bluez_adapter() is not None})
+            send({"type": "pong", "version": VERSION, "bluetooth": _bluez_adapter() is not None, "card": _card_mode() != "off"})
         elif kind == "start":
             if active_t is not None and active_t.is_alive():
                 send({"type": "error", "id": str(msg.get("id", "")), "name": "NotAllowedError", "message": "Another passkey request is already in progress."})
                 continue
-            active_id, active_c = str(msg.get("id", "")), threading.Event()
-            active_t = threading.Thread(target=run_ceremony, args=(msg, psl, send, active_c), daemon=True)
+            active_id, active_c, active_s = str(msg.get("id", "")), threading.Event(), threading.Event()
+            active_t = threading.Thread(target=run_ceremony, args=(msg, psl, send, active_c, active_s), daemon=True)
             active_t.start()
+        elif kind == "transport":
+            if active_c is not None and str(msg.get("id", "")) == active_id and msg.get("transport") == "card":
+                active_s.set()
         elif kind == "cancel":
             cid = str(msg.get("id", ""))
             if active_c is not None and (not cid or cid == active_id):
@@ -1165,6 +1372,8 @@ def main() -> None:
 
     if active_c is not None:
         active_c.set()
+    if active_s is not None:
+        active_s.set()
     if active_t is not None:
         active_t.join(timeout=2.5)
 

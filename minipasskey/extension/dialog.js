@@ -8,6 +8,8 @@ const STATUS = {
   connecting: 'Phone detected nearby. Connecting…',
   connected: 'Connected. Confirm on your phone.',
   restarting: 'Connection interrupted. Showing a new code…',
+  'card-waiting': 'Touch the card and enter your PIN.',
+  'card-reading': 'Talking to the card…',
 };
 
 // ================================================== ISO/IEC 18004 QR (ECC M)
@@ -270,10 +272,19 @@ if (typeof browser !== 'undefined' && typeof document !== 'undefined') {
       drawQr($('qr'), msg.fido);
     }
     $('status').textContent = msg.detail || STATUS[msg.state] || msg.state || '';
+
+    const onCard = typeof msg.state === 'string' && msg.state.indexOf('card-') === 0;
+    document.querySelector('.qr-box').hidden = onCard;
+    const cardBox = $('card-box');
+    const card = msg.card && msg.card.available ? msg.card : null;
+    cardBox.hidden = !card || onCard;
+    $('card-reader').textContent = card ? String(card.reader || 'connected reader') : '';
+    $('use-card').disabled = !card;
   });
 
   port.onDisconnect.addListener(() => window.close());
   $('cancel').addEventListener('click', () => port.postMessage({ type: 'cancel' }));
   $('use-key').addEventListener('click', () => port.postMessage({ type: 'useSecurityKey' }));
+  $('use-card').addEventListener('click', () => port.postMessage({ type: 'useCard' }));
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') port.postMessage({ type: 'cancel' }); });
 }

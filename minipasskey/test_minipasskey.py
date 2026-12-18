@@ -11,9 +11,12 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 
-sys.path.insert(0, "/usr/local/lib/minipasskey")
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
 import host
+import card
 
 
 def test_crypto_vectors() -> None:
@@ -273,13 +276,17 @@ def test_native_host_stdio() -> None:
         (ln,) = struct.unpack("@I", hdr)
         return json.loads(proc.stdout.read(ln).decode())
 
+    env = dict(os.environ, MINIPASSKEY_CARD="off")
     proc = subprocess.Popen(
-        ["su", "-s", "/bin/sh", "em", "-c", "/usr/local/lib/minipasskey/host.py"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        [sys.executable, os.path.join(HERE, "host.py")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
     )
     send(proc, {"type": "ping"})
     pong = recv(proc)
-    assert pong == {"type": "pong", "version": host.VERSION, "bluetooth": True}, pong
+    assert pong["type"] == "pong" and pong["version"] == host.VERSION, pong
+    assert pong["bluetooth"] is (host._bluez_adapter() is not None), pong
+    assert pong["card"] is False, pong
+    bluetooth = bool(pong["bluetooth"])
 
     # Spoofed rpId rejected BEFORE any QR is emitted
     send(proc, {"type": "start", "id": "bad1", "cmd": "get", "origin": "https://alice.github.io", "options": {"challenge": "AAAA", "rpId": "github.io"}})
@@ -287,9 +294,23 @@ def test_native_host_stdio() -> None:
     assert err["type"] == "error" and err["name"] == "SecurityError", err
 
     # Valid start -> emits QR with validated rpId + starts real BLE scan -> clean cancel
+    if not bluetooth:
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0
+        print("[ok] native host stdio (ping, spoofed rpId rejected; BLE/QR path skipped: no adapter)")
+        return
     send(proc, {"type": "start", "id": "ok1", "cmd": "get", "origin": "https://webauthn.io", "options": {"challenge": "AAAA", "rpId": "webauthn.io"}})
-    qr = recv(proc)
-    assert qr["type"] == "qr" and qr["fido"].startswith("FIDO:/") and qr["rpId"] == "webauthn.io" and qr["origin"] == "https://webauthn.io", qr
+    seen = []
+    for _ in range(5):
+        msg = recv(proc)
+        seen.append(msg)
+        if msg["type"] == "qr":
+            break
+    qr = seen[-1]
+    assert qr["type"] == "qr", seen
+    assert qr["fido"].startswith("FIDO:/") and qr["rpId"] == "webauthn.io" and qr["origin"] == "https://webauthn.io", qr
+    card_msgs = [m for m in seen if m["type"] == "card"]
+    assert card_msgs == [{"type": "card", "id": "ok1", "available": False, "reader": None, "detail": "card transport disabled", "remainingDiscoverableCredentials": None}], card_msgs
     st = recv(proc)
     assert st["type"] == "state" and st["state"] == "waiting", st
     send(proc, {"type": "cancel", "id": "ok1"})
@@ -298,11 +319,20 @@ def test_native_host_stdio() -> None:
     assert proc.stdin is not None
     proc.stdin.close()
     assert proc.wait(timeout=5) == 0
-    print(f"[ok] live native host as user 'em' (QR len={len(qr['fido'])}, Bluetooth=True, clean BLE cancel)")
+    print(f"[ok] live native host stdio (QR len={len(qr['fido'])}, Bluetooth=True, clean BLE cancel)")
 
 
 def test_extension_js_and_qr() -> None:
-    node = "/root/.local/share/pi-node/current/bin/node"
+    node = next(
+        (p for p in (
+            os.environ.get("NODE"),
+            "/root/.local/share/pi-node/current/bin/node",
+            "/home/em/.local/share/pi-node/current/bin/node",
+            "/usr/bin/node",
+        ) if p and os.path.exists(p)),
+        "node",
+    )
+    ext = os.path.join(HERE, "extension")
     script = r"""
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -532,6 +562,7 @@ await assert.rejects(
 console.log('[ok] dialog.js QR decode + RS check (V5..V10) & page.js/bridge.js tests');
 process.exit(0);
 """
+    script = script.replace("/usr/local/lib/minipasskey/extension", ext)
     with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=False) as f:
         f.write(script)
         path = f.name
@@ -547,6 +578,288 @@ process.exit(0);
         os.unlink(path)
 
 
+class _FakeReader:
+    """Reassembles chained CTAP APDUs and answers with canned responses."""
+
+    def __init__(self, answers, handler=None):
+        self.answers = list(answers)
+        self.handler = handler
+        self.apdus = []
+        self.body = b""
+        self.last_body = b""
+        self.entered = False
+        self.exited = False
+
+    def __enter__(self):
+        self.entered = True
+        return self
+
+    def __exit__(self, *exc):
+        self.exited = True
+        return False
+
+    def transmit(self, apdu):
+        self.apdus.append(apdu)
+        assert apdu[1] == 0x10, apdu.hex()
+        assert apdu[4] == len(apdu) - 6 and len(apdu) - 6 <= card.MAX_CHUNK, apdu.hex()
+        self.body += apdu[5:-1]
+        if apdu[0] == 0x80:
+            self.body, self.last_body = b"", self.body
+            return self.handler(self.last_body) if self.handler else self.answers.pop(0)
+        assert apdu[0] == 0x90, apdu.hex()
+        return b"", 0x9000
+
+
+def _cbor_resp(obj) -> tuple[bytes, int]:
+    return b"\x00" + host.cbor_encode(obj), 0x9000
+
+
+def _auth_data(rp_id: str, flags: int, counter: int = 7, cred_id: bytes = b"", cose: dict | None = None,
+               ext: dict | None = None) -> bytes:
+    ad = hashlib.sha256(rp_id.encode()).digest() + bytes([flags]) + struct.pack("!I", counter)
+    if flags & 0x40:
+        ad += b"\x00" * 16 + struct.pack("!H", len(cred_id)) + cred_id + host.cbor_encode(cose or {})
+    if flags & 0x80:
+        ad += host.cbor_encode(ext or {})
+    return ad
+
+
+def _card_cose(alg: int = -7) -> dict:
+    k = host.P256Key()
+    try:
+        return {1: 2, 3: alg, -1: 1, -2: k.pub65[1:33], -3: k.pub65[33:65]}
+    finally:
+        k.close()
+
+
+def test_card_transport() -> None:
+    payload = host.cbor_encode({1: b"\x01" * 32, 2: {"id": "example.com"}})
+    reader = _FakeReader([_cbor_resp({1: "packed", 3: {"sig": b"\xaa"}})])
+
+    out = card.send_ctap(reader, card.CTAP_MAKE_CREDENTIAL, payload)
+
+    assert out == {1: "packed", 3: {"sig": b"\xaa"}}
+    assert reader.last_body == bytes([card.CTAP_MAKE_CREDENTIAL]) + payload
+    assert len(reader.apdus) == 1 and reader.apdus[0][0] == 0x80
+
+    # A request larger than one chunk is chained: 0x90 for all but the last APDU.
+    big = host.cbor_encode({1: b"\x02" * 600})
+    reader = _FakeReader([_cbor_resp({2: b"ok"})])
+    card.send_ctap(reader, card.CTAP_GET_ASSERTION, big)
+    assert len(reader.apdus) > 1
+    assert [a[0] for a in reader.apdus] == [0x90] * (len(reader.apdus) - 1) + [0x80]
+    assert reader.last_body == bytes([card.CTAP_GET_ASSERTION]) + big
+
+    for bad, text in (((b"", 0x6A82), "SW 6A82"), ((b"", 0x9000), "empty CTAP response")):
+        try:
+            card.send_ctap(_FakeReader([bad]), card.CTAP_GET_INFO)
+            raise AssertionError("expected CardError for " + text)
+        except card.CardError as e:
+            assert e.code == card.CardError.TRANSPORT and text in e.message, e.message
+
+    for code, name in ((0x31, "NotAllowedError"), (0x28, "NotAllowedError"), (0x19, "InvalidStateError"),
+                       (0x2B, "NotSupportedError"), (0x11, "UnknownError"), (0x77, "NotAllowedError")):
+        try:
+            card.send_ctap(_FakeReader([(bytes([code]), 0x9000)]), card.CTAP_GET_ASSERTION)
+            raise AssertionError(f"expected ProtocolError for 0x{code:02X}")
+        except host.ProtocolError as e:
+            assert e.name == name, (code, e.name)
+
+    try:
+        card.send_ctap(_FakeReader([]), card.CTAP_MAKE_CREDENTIAL, b"\x00" * (card.MAX_CTAP_REQUEST + 1))
+        raise AssertionError("expected CardError for oversized request")
+    except card.CardError as e:
+        assert "too large" in e.message
+
+    assert card.MAX_CHUNK < card.MAX_CTAP_REQUEST and card.CRED_ID_LEN == 112
+    print("[ok] card CTAP2 framing over PC/SC: chaining, status words, error mapping, size limit")
+
+
+def test_card_auth_data_and_hmac_secret() -> None:
+    rp = "example.com"
+    cose = _card_cose()
+    ad = _auth_data(rp, 0xC5, 9, b"\x11" * 112, cose, {"hmac-secret": b"\x00" * 32})
+    p = card.parse_auth_data(ad, rp)
+    assert p["flags"] == 0xC5 and p["up"] and p["uv"] and p["counter"] == 9
+    assert p["cred_id"] == b"\x11" * 112 and p["cose"] == cose
+    assert card.find_hmac_secret(p["extensions"]) == b"\x00" * 32
+    assert card.find_hmac_secret({"prf": b"\x01" * 48}) == b"\x01" * 48
+    assert card.find_hmac_secret({"x": b"\x02" * 80}) == b"\x02" * 80
+    assert card.find_hmac_secret({"x": b"\x03" * 33}) is None and card.find_hmac_secret(None) is None
+
+    for bad, text in ((ad[:36], "truncated authenticator data"), (_auth_data("evil.example", 0x41, 1), "different site")):
+        try:
+            card.parse_auth_data(bad, rp)
+            raise AssertionError("expected SecurityError for " + text)
+        except host.ProtocolError as e:
+            assert e.name == "SecurityError" and text in e.message, e.message
+    try:
+        card.parse_auth_data(_auth_data(rp, 0x40, 1, b"\x11" * 4, cose)[:54], rp)
+        raise AssertionError("expected SecurityError for truncated attested credential data")
+    except host.ProtocolError as e:
+        assert "truncated attested credential data" in e.message
+    try:
+        card.parse_auth_data(_auth_data(rp, 0x40, 1, b"\x11" * 112, cose)[:-6], rp)
+        raise AssertionError("expected SecurityError for unreadable credential key")
+    except host.ProtocolError as e:
+        assert "unreadable authenticator data" in e.message
+
+    k, kh, token, cd_hash = secrets.token_bytes(32), secrets.token_bytes(32), secrets.token_bytes(32), hashlib.sha256(b"cd").digest()
+    salts = [secrets.token_bytes(32), secrets.token_bytes(32)]
+    params = card.hmac_secret_params(cose, kh, k, salts)
+    assert params[1] == cose and params[4] == card.PIN_PROTOCOL and len(params[2]) == 16 + 32 * len(salts)
+    assert params[3] == hmac.digest(kh, params[2], "sha256")
+    blob = params[2][:16] + card.aes256_cbc(k, params[2][:16], b"".join(salts), True)
+    assert card.decrypt_hmac_secret(k, blob) == salts
+    assert card.decrypt_hmac_secret(k, blob[:16] + card.aes256_cbc(k, blob[:16], salts[0], True)) == [salts[0]]
+    assert card.pin_auth(token, cd_hash) == hmac.digest(token, cd_hash, "sha256")
+
+    real = card.get_retries
+    card.get_retries = lambda reader: 5
+    try:
+        e = card.card_error(0x31, object())
+        assert e.name == "NotAllowedError" and e.message == "The card PIN was not accepted. 5 tries left.", e.message
+        assert "no room" in card.card_error(0x28).message
+        assert card.card_error(0x32).name == "NotAllowedError" and "blocked" in card.card_error(0x32).message
+        assert "0x77" in card.card_error(0x77).message
+    finally:
+        card.get_retries = real
+    print("[ok] card authenticator data parsing, hmac-secret parameters and CTAP error messages")
+
+
+def test_card_pin_token_simulated_authenticator() -> None:
+    """Simulated card: checks that the pinUvAuthToken request matches the applet's parser."""
+    pin, rp_id, token = "123456", "example.com", secrets.token_bytes(32)
+    card_key = host.P256Key()
+    seen: dict = {}
+    try:
+        def handler(body: bytes):
+            assert body[0] == card.CTAP_CLIENT_PIN, body[0]
+            m, end = host.cbor_decode_one(body, 1)
+            assert end == len(body), (end, len(body))
+            if m.get(2) == card.CLIENT_PIN_GET_KEY_AGREEMENT:
+                assert list(m.keys()) == [1, 2] and m[1] == card.PIN_PROTOCOL
+                return _cbor_resp({1: {1: 2, 3: -25, -1: 1, -2: card_key.pub65[1:33], -3: card_key.pub65[33:65]}})
+            # The applet reads keys 1, 2, 3, 6, 9, 10 in that order (FIDO2Applet.handleClientPinGetToken).
+            assert body[1:7] == b"\xA6\x01\x02\x02\x09\x03", body[1:7].hex()
+            assert list(m.keys()) == [1, 2, 3, 6, 9, 10], list(m.keys())
+            assert m[1] == card.PIN_PROTOCOL and m[2] == card.CLIENT_PIN_GET_TOKEN_WITH_PERMISSIONS
+            assert m[9] == card.PERM_MAKE_CREDENTIAL and m[10] == rp_id
+            assert len(m[6]) == 32 and len(m[3][-2]) == 32 and len(m[3][-3]) == 32
+            platform_pub = b"\x04" + m[3][-2] + m[3][-3]
+            k, kh = card._derive(card_key.ecdh(platform_pub))
+            assert card.aes256_cbc(k, m[6][:16], m[6][16:], False) == hashlib.sha256(pin.encode()).digest()[:16]
+            seen.update(k=k, kh=kh, platform_pub=platform_pub)
+            iv = secrets.token_bytes(16)
+            return _cbor_resp({1: iv + card.aes256_cbc(k, iv, token, True)})
+
+        reader = _FakeReader([], handler)
+        session = card.get_pin_token(reader, pin, card.PERM_MAKE_CREDENTIAL, rp_id)
+        assert len(reader.apdus) == 2
+        assert session.token == token and session.k == seen["k"] and session.kh == seen["kh"]
+        assert session.cose == {1: 2, 3: -25, -1: 1, -2: seen["platform_pub"][1:33], -3: seen["platform_pub"][33:65]}
+    finally:
+        card_key.close()
+    print("[ok] card pinUvAuthToken request against a simulated authenticator (protocol 2, permissions, rpId)")
+
+
+def test_card_response_and_ceremony() -> None:
+    rp, cd_json = "example.com", b'{"type":"webauthn.get","challenge":"AA"}'
+    cd_hash = hashlib.sha256(cd_json).digest()
+    info = {2: ["rk", "clientPin", "hmac-secret"], 7: 23, 8: 112, 9: ["usb"], 20: 0}
+    cose = _card_cose()
+    cred_id = b"\x22" * 112
+
+    create_opts = {"user": {"id": host.b64u_enc(b"user-1")}, "extensions": {"prf": {}, "credProps": True},
+                   "authenticatorSelection": {"residentKey": "preferred"}}
+    resp = {1: "none", 2: _auth_data(rp, 0xC5, 1, cred_id, cose, {"hmac-secret": True}), 3: {}}
+    out = host.format_card_response("create", rp, cd_json, create_opts, info, resp)
+    assert out["id"] == out["rawId"] == host.b64u_enc(cred_id) and out["type"] == "public-key"
+    assert out["authenticatorAttachment"] == "cross-platform"
+    assert out["response"]["transports"] == ["smart-card", "usb"]
+    assert out["response"]["publicKeyAlgorithm"] == -7 and out["response"]["publicKey"]
+    assert host.cbor_decode(host.b64u_dec(out["response"]["attestationObject"]))["fmt"] == "none"
+    assert out["clientExtensionResults"] == {"prf": {"enabled": True}, "credProps": {"rk": True}}
+
+    try:
+        host.format_card_response("create", rp, cd_json, create_opts, info, {1: "none", 2: _auth_data(rp, 0x05, 1), 3: {}})
+        raise AssertionError("expected UnknownError for missing attested credential data")
+    except host.ProtocolError as e:
+        assert "Missing attested credential data." in e.message
+
+    k = secrets.token_bytes(32)
+    session = card.PinSession(secrets.token_bytes(32), k, secrets.token_bytes(32), cose)
+    salt = hashlib.sha256(b"WebAuthn PRF\x00" + b"salt").digest()
+    iv = secrets.token_bytes(16)
+    blob = iv + card.aes256_cbc(k, iv, salt, True)
+    get_opts = {"allowCredentials": [{"id": host.b64u_enc(cred_id), "type": "public-key"}], "extensions": {"prf": {"eval": {"first": host.b64u_enc(b"salt")}}}}
+    g = {1: {"id": cred_id, "type": "public-key"}, 2: _auth_data(rp, 0x85, 2, ext={"hmac-secret": blob}),
+         3: b"\x33" * 70, 4: {"id": b"user-1"}}
+    out = host.format_card_response("get", rp, cd_json, get_opts, info, g, session)
+    assert out["id"] == host.b64u_enc(cred_id)
+    assert out["response"]["signature"] == host.b64u_enc(b"\x33" * 70)
+    assert out["response"]["userHandle"] == host.b64u_enc(b"user-1")
+    assert out["clientExtensionResults"]["prf"]["results"] == {"first": host.b64u_enc(salt)}
+
+    for broken, text in (({1: {"id": cred_id}, 2: g[2]}, "omitted signature"),
+                         ({2: g[2], 3: g[3]}, "omitted credential ID"),
+                         ({1: {"id": cred_id}, 3: g[3]}, "no authenticator data")):
+        try:
+            host.format_card_response("get", rp, cd_json, {"allowCredentials": []}, info, broken)
+            raise AssertionError("expected UnknownError for " + text)
+        except host.ProtocolError as e:
+            assert e.name == "UnknownError" and text in e.message, e.message
+
+    # run_card_ceremony with every card call faked.
+    sent: list = []
+    calls: list = []
+    real = {n: getattr(card, n) for n in ("open_reader", "get_info", "prompt_pin", "get_pin_token", "send_ctap")}
+    try:
+        reader = _FakeReader([])
+        card.open_reader = lambda: reader
+        card.get_info = lambda r: info
+        card.prompt_pin = lambda: "123456"
+        card.get_pin_token = lambda r, pin, perms, rp: calls.append((pin, perms, rp)) or session
+        card.send_ctap = lambda r, command, payload=b"": (
+            {2: resp[2], 3: {}} if command == card.CTAP_MAKE_CREDENTIAL else {1: g[1], 2: g[2], 3: g[3], 4: g[4]})
+        cancel = threading.Event()
+        try:
+            host.run_card_ceremony("r1", "create", rp, cd_json, cd_hash, create_opts, sent.append, cancel)
+            raise AssertionError("expected refusal: the card reports no free resident slot")
+        except host.ProtocolError as e:
+            assert e.name == "NotAllowedError" and "no free memory for another discoverable passkey" in e.message
+        assert reader.entered and reader.exited and calls == []
+        assert [m["state"] for m in sent if m["type"] == "state"] == ["card-waiting", "card-reading"]
+
+        sent.clear()
+        host.run_card_ceremony("r2", "create", rp, cd_json, cd_hash, {**create_opts, "authenticatorSelection": {}},
+                               sent.append, cancel)
+        assert calls == [("123456", card.PERM_MAKE_CREDENTIAL, rp)]
+        assert sent[-1]["type"] == "result" and sent[-1]["id"] == "r2"
+        assert sent[-1]["credential"]["clientExtensionResults"]["credProps"] == {"rk": False}
+
+        sent.clear()
+        host.run_card_ceremony("r3", "get", rp, cd_json, cd_hash, get_opts, sent.append, cancel)
+        assert calls[-1] == ("123456", card.PERM_GET_ASSERTION, rp)
+        assert sent[-1]["credential"]["clientExtensionResults"]["prf"]["results"]["first"] == host.b64u_enc(salt)
+
+        sent.clear()
+        host.run_card_ceremony("r4", "get", rp, cd_json, cd_hash, {**get_opts, "userVerification": "discouraged"},
+                               sent.append, cancel)
+        assert len(calls) == 2 and "prf" not in sent[-1]["credential"]["clientExtensionResults"]
+
+        card.open_reader = lambda: (_ for _ in ()).throw(card.CardError(card.CardError.NO_CARD, "No card is inserted in the reader."))
+        try:
+            host.run_card_ceremony("r5", "get", rp, cd_json, cd_hash, get_opts, sent.append, cancel)
+            raise AssertionError("expected NotAllowedError for a missing card")
+        except host.ProtocolError as e:
+            assert e.name == "NotAllowedError" and e.message == "No card is inserted in the reader."
+    finally:
+        for n, f in real.items():
+            setattr(card, n, f)
+    print("[ok] card create/get response formatting, PRF results and run_card_ceremony (fake reader, no card touched)")
+
+
 if __name__ == "__main__":
     test_crypto_vectors()
     test_noise_knpsk0_handshake()
@@ -554,4 +867,8 @@ if __name__ == "__main__":
     test_psl_and_ssrf()
     test_native_host_stdio()
     test_extension_js_and_qr()
+    test_card_transport()
+    test_card_auth_data_and_hmac_secret()
+    test_card_pin_token_simulated_authenticator()
+    test_card_response_and_ceremony()
     print("ALL TESTS PASSED")
