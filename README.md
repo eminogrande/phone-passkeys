@@ -213,3 +213,10 @@ The native host in `host/` is released under the GNU LGPL 2.1 or later
 (`host/LICENSE`) because it statically links libwebauthn (LGPL-2.1-or-later).
 The extension's structure is informed by the credentialsd helper add-on but
 written independently.
+
+## Local install bits (added 2026-12-19)
+
+The machine `emino` runs the 1.0.0 host (commit 585ccc9) from `/usr/local/lib/minipasskey`, while `main` is at 1.1.0. Two files on that machine are not produced by `install.sh`:
+
+- `packaging/native-messaging-host.minipasskey.json`: the manifest at `~/.config/mozilla/native-messaging-hosts/minipasskey.json` (Zen browser, extension `phone-passkeys@zen-extensions.local`, host path `/usr/local/lib/minipasskey/host.py`).
+- `packaging/firefox-policies.json`: `/etc/firefox/policies/policies.json`, which sets `xpinstall.signatures.required=false` so the unsigned extension can be installed.

@@ -1,0 +1,10 @@
+{
+  "policies": {
+    "Preferences": {
+      "xpinstall.signatures.required": {
+        "Value": false,
+        "Status": "locked"
+      }
+    }
+  }
+}

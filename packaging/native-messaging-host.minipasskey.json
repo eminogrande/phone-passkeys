@@ -1,0 +1,9 @@
+{
+  "name": "minipasskey",
+  "description": "MiniPasskey native host",
+  "path": "/usr/local/lib/minipasskey/host.py",
+  "type": "stdio",
+  "allowed_extensions": [
+    "phone-passkeys@zen-extensions.local"
+  ]
+}
