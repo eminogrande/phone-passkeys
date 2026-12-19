@@ -1,8 +1,8 @@
 {
   "manifest_version": 2,
   "name": "MiniPasskey",
-  "version": "1.0.0",
-  "description": "Minimal, hardened WebAuthn hybrid transport (phone QR passkeys) for Firefox on Linux.",
+  "version": "1.1.0",
+  "description": "Minimal, hardened WebAuthn hybrid transport (phone QR passkeys) plus a CTAP2-over-PC/SC smart-card transport for Firefox on Linux.",
   "browser_specific_settings": {
     "gecko": {
       "id": "phone-passkeys@zen-extensions.local",

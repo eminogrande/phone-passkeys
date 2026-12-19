@@ -125,6 +125,10 @@ function onNativeMessage(req, m) {
   } else if (m.type === 'state') {
     req.state = m.state;
     req.detail = m.detail || null;
+    if (m.state === 'card-waiting') openDialog(req);
+    pushDialog(req);
+  } else if (m.type === 'card') {
+    req.card = { available: !!m.available, reader: m.reader || null, detail: m.detail || '', remaining: m.remainingDiscoverableCredentials };
     pushDialog(req);
   } else if (m.type === 'result') {
     finish(req, { credential: m.credential }, true);
@@ -143,6 +147,7 @@ function snapshot(req) {
     fido: req.fido,
     state: req.state,
     detail: req.detail,
+    card: req.card || null,
   };
 }
 
@@ -190,6 +195,12 @@ function onDialogPort(port) {
     if (!msg || typeof msg !== 'object' || req.done) return;
     if (msg.type === 'cancel') finish(req, errReply('NotAllowedError', 'Passkey request cancelled.'));
     else if (msg.type === 'useSecurityKey') finish(req, { useNative: true });
+    else if (msg.type === 'useCard' && req.nativePort && req.card && req.card.available) {
+      req.state = 'card-waiting';
+      req.detail = 'Touch the card and enter your PIN.';
+      try { req.nativePort.postMessage({ type: 'transport', transport: 'card', id: req.id }); } catch (_) {}
+      pushDialog(req);
+    }
   });
   port.onDisconnect.addListener(() => {
     if (req.dialogPort === port) req.dialogPort = null;
